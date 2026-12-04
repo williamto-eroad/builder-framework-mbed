@@ -16,12 +16,14 @@ import hashlib
 import sys
 import shutil
 import os
+import subprocess
 import warnings
 
 from SCons.Script import COMMAND_LINE_TARGETS, DefaultEnvironment
 
 from platformio import fs
 from platformio import util
+from platformio.builder.tools.piolib import PlatformIOLibBuilder
 from platformio.compat import WINDOWS, hashlib_encode_data
 
 env = DefaultEnvironment()
@@ -39,16 +41,19 @@ warnings.simplefilter("ignore")
 # - https://github.com/platformio/builder-framework-mbed/issues/27
 # - https://github.com/platformio/builder-framework-mbed/issues/28
 # - https://github.com/platformio/builder-framework-mbed/pull/31
-sys.path.insert(
-    0,
-    os.path.join(
-        FRAMEWORK_DIR,
-        "platformio",
-        "package_deps",
-        "py%d%s"
-        % (sys.version_info.major, "_old" if sys.version_info < (3, 9) else ""),
-    ),
-)
+package_deps = os.path.join(FRAMEWORK_DIR, "platformio", "package_deps")
+if sys.version_info >= (3, 9):
+    dependency_dir = os.path.join(package_deps, "py3_compat_v2")
+    if not os.path.isfile(os.path.join(dependency_dir, ".complete")):
+        subprocess.check_call([
+            sys.executable,
+            os.path.join(FRAMEWORK_DIR, "platformio", "install_python_deps.py"),
+        ])
+else:
+    dependency_dir = os.path.join(
+        package_deps, "py%d_old" % sys.version_info.major
+    )
+sys.path.insert(0, dependency_dir)
 sys.path.insert(1, FRAMEWORK_DIR)
 
 from pio_mbed_adapter import PlatformioMbedAdapter
@@ -74,6 +79,56 @@ def shorten_path(path):
             return output_buf.value
         else:
             output_buf_size = needed
+
+
+def get_dynamic_manifest(lib_path):
+    def _fix_paths(paths, lib_path):
+        result = []
+        for p in paths:
+            fixed_path = p.replace(
+                os.path.join("features", "unsupported", os.path.basename(lib_path), ""),
+                "",
+            )
+            result.append(fixed_path)
+        return result
+
+    lib_processor = PlatformioMbedAdapter(
+        [lib_path],
+        env.subst("$PROJECTSRC_DIR"),
+        get_mbed_target(env.subst("$BOARD")),
+        FRAMEWORK_DIR,
+    )
+
+    config = lib_processor.extract_project_info(generate_config=False)
+    src_files = _fix_paths(config.get("src_files"), lib_path)
+
+    inc_dirs = [
+        os.path.join(FRAMEWORK_DIR, d).replace("\\", "/")
+        for d in config.get("inc_dirs")
+        if not os.path.isabs(d)
+    ]
+
+    name = os.path.basename(lib_path)
+
+    manifest = {
+        "name": "mbed-" + name,
+        "build": {"flags": ["-I."], "srcFilter": ["-<*>"], "libArchive": False},
+    }
+
+    if inc_dirs:
+        extra_script = os.path.join(env.subst("$BUILD_DIR"), name + "_extra_script.py")
+        manifest["build"]["extraScript"] = extra_script.replace("\\", "/")
+        if not os.path.isfile(extra_script):
+            with open(extra_script, "w") as fp:
+                fp.write("Import('env')\n")
+                fp.write(
+                    "env.Prepend(CPPPATH=[%s])" % ("'" + "', '".join(inc_dirs) + "'")
+                )
+
+    for f in src_files:
+        manifest["build"]["srcFilter"].extend([" +<%s>" % f])
+
+    return manifest
 
 
 def get_mbed_target(board_type):
@@ -162,18 +217,30 @@ for f in ("PIO_FRAMEWORK_MBED_FILESYSTEM_PRESENT", "PIO_FRAMEWORK_MBED_EVENTS_PR
             "and/or a standalone library!" % f
         )
 
-src_folders = [
-    "cmsis",
-    "connectivity",
-    "drivers",
-    "events",
-    "features",
-    "hal",
-    "platform",
-    "rtos",
-    "storage",
-    "targets",
+src_paths = [
+    os.path.join(FRAMEWORK_DIR, "drivers"),
+    os.path.join(FRAMEWORK_DIR, "events"),
+    os.path.join(FRAMEWORK_DIR, "hal"),
+    os.path.join(FRAMEWORK_DIR, "platform"),
+    os.path.join(FRAMEWORK_DIR, "targets"),
 ]
+
+MBED_RTOS = "PIO_FRAMEWORK_MBED_RTOS_PRESENT" in env.Flatten(env.get("CPPDEFINES", []))
+
+if MBED_RTOS:
+    src_paths.extend(
+        [
+            os.path.join(FRAMEWORK_DIR, "cmsis"),
+            os.path.join(FRAMEWORK_DIR, "components"),
+            os.path.join(FRAMEWORK_DIR, "features"),
+            os.path.join(FRAMEWORK_DIR, "rtos"),
+        ]
+    )
+
+else:
+    # in mbed 2 only cmsis headers used
+    env.Append(CPPPATH=[os.path.join(FRAMEWORK_DIR, "cmsis", "TARGET_CORTEX_M")])
+
 
 if not os.path.isdir(env.subst("$BUILD_DIR")):
     os.makedirs(env.subst("$BUILD_DIR"))
@@ -185,7 +252,7 @@ if not os.path.isfile(app_config):
 build_profile = get_build_profile(cpp_defines)
 
 framework_processor = PlatformioMbedAdapter(
-    [os.path.join(FRAMEWORK_DIR, f) for f in src_folders],
+    src_paths,
     env.subst("$BUILD_DIR"),
     get_mbed_target(env.subst("$BOARD")),
     FRAMEWORK_DIR,
@@ -207,6 +274,7 @@ env.Replace(AS="$CC", ASCOM="$ASPPCOM")
 for scope in ("asm", "c", "cxx"):
     if "-c" in configuration.get("build_flags").get(scope, []):
         configuration.get("build_flags").get(scope).remove("-c")
+
 
 env.AppendUnique(
     ASFLAGS=configuration.get("build_flags").get("asm"),
@@ -273,21 +341,18 @@ if not board.get("build.ldscript", ""):
 # Compile core part
 #
 
-lib_sources = dict()
-
+src_filter = "-<*>"
+usb_dir = os.path.join("drivers", "source", "usb")
 for f in configuration.get("src_files"):
-    lib_name = f.split(os.path.sep)[0]
-    if lib_name not in lib_sources:
-        lib_sources[lib_name] = ["-<*>"]
-    lib_sources[lib_name].append("+<%s>" % "/".join(f.split(os.path.sep)[1:]))
+    # Exclude USB related source files from mbed2 build as they contain
+    # references to RTOS API which is also not included.
+    if not MBED_RTOS and usb_dir in f:
+        continue
+    src_filter = src_filter + " +<%s>" % f
 
-
-for lib_name, src_filter in lib_sources.items():
-    env.BuildSources(
-        os.path.join("$BUILD_DIR", "FrameworkMbed" + lib_name),
-        os.path.join(FRAMEWORK_DIR, lib_name),
-        src_filter=src_filter,
-    )
+env.BuildSources(
+    os.path.join("$BUILD_DIR", "FrameworkMbed"), FRAMEWORK_DIR, src_filter=src_filter
+)
 
 #
 # mbed has its own independent merge process
@@ -305,4 +370,30 @@ def merge_firmwares(target, source, env):
 
         framework_processor.apply_hook(
             env.subst(os.path.join("$BUILD_DIR/$PROGNAME$PROGSUFFIX")), firmware_file
+        )
+
+
+new_builders = env.get("BUILDERS", {})
+new_builders["MergeHex"] = Builder(action=merge_firmwares, suffix=".hex")
+env.Replace(BUILDERS=new_builders)
+
+#
+# Add legacy libs as standalone
+#
+
+if not MBED_RTOS:
+    legacy_libs = (
+        os.path.join(FRAMEWORK_DIR, "features", "unsupported", "dsp"),
+        os.path.join(FRAMEWORK_DIR, "features", "unsupported", "rpc"),
+        os.path.join(FRAMEWORK_DIR, "features", "unsupported", "USBDevice"),
+        os.path.join(FRAMEWORK_DIR, "features", "unsupported", "USBHost"),
+    )
+
+    for lib in legacy_libs:
+        env.Append(
+            EXTRA_LIB_BUILDERS=[
+                PlatformIOLibBuilder(
+                    env, os.path.join(FRAMEWORK_DIR, lib), get_dynamic_manifest(lib)
+                )
+            ]
         )

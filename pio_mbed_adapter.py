@@ -27,7 +27,7 @@ from tools.targets import TARGET_MAP, Target, update_target_data
 from tools.utils import generate_update_filename
 
 from pio_mock_notifier import PlatformioFakeNotifier
-from pio_resources_fixed_path import MbedResourcesFixedPath, MbedIgnoreSetFixedPath
+from pio_resources_fixed_path import MbedResourcesFixedPath
 
 # A handy global as PlatformIO supports only GCC toolchain
 TOOLCHAIN_NAME = "GCC_ARM"
@@ -79,8 +79,8 @@ class PlatformioMbedAdapter(object):
     def get_target_config(self):
         target_info = TARGET_MAP.get(self.target, "")
         if not target_info:
-            sys.stderr.write("Failed to extract configuration for %s.\n" % self.target)
-            sys.stderr.write("It might not be supported in the this Mbed release.\n")
+            sys.stderr.write(
+                "Failed to extract info for %s target\n" % self.target)
             sys.exit(1)
 
         return target_info
@@ -193,30 +193,15 @@ class PlatformioMbedAdapter(object):
         #         error_msg = "The library src folder doesn't exist:%s", src_path
         #         raise Exception(error_msg)
 
-        self.resources = MbedResourcesFixedPath(
-            self.framework_path, self.notify
-        ).scan_with_toolchain(
-            self.src_paths, self.toolchain, dependencies_paths, inc_dirs=inc_dirs
-        )
+        self.resources = MbedResourcesFixedPath(self.framework_path, self.notify).scan_with_toolchain(
+            self.src_paths, self.toolchain, dependencies_paths,
+            inc_dirs=inc_dirs)
 
         src_files = (
-            self.resources.s_sources
-            + self.resources.c_sources
-            + self.resources.cpp_sources
+            self.resources.s_sources +
+            self.resources.c_sources +
+            self.resources.cpp_sources
         )
-
-        project_dir = backup_cwd
-        ignorefile = join(project_dir, ".mbedignore")
-        if os.path.isfile(ignorefile):
-            # Exclude sources according to ignore patterns loaded from .mbedignore
-            ignoreset = MbedIgnoreSetFixedPath()
-            ignoreset.add_mbedignore(".", ignorefile)
-
-            src_files = [
-                file
-                for file in src_files
-                if not ignoreset.is_ignored(file)
-            ]
 
         if generate_config:
             self.generate_mbed_config_file()
